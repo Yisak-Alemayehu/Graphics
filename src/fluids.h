@@ -39,6 +39,11 @@ inline float accelerationToSim(float accelerationReal, int gridCells) {
     return accelerationReal / cellSizeMeters(gridCells);
 }
 
+// Real speed (m/s) -> simulation speed (cells/s).
+inline float speedToSim(float metersPerSecond, int gridCells) {
+    return metersPerSecond / cellSizeMeters(gridCells);
+}
+
 // Simulation speed (cells/s) -> real speed (m/s).
 inline float speedToReal(float speedCellsPerSecond, int gridCells) {
     return speedCellsPerSecond * cellSizeMeters(gridCells);

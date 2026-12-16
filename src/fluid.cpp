@@ -6,7 +6,8 @@
 //   1. diffuse velocity  - viscosity smooths out speed differences
 //   then, once per sub-step (usually 1, liquids need 2):
 //   2. forces: heaters/coolers change temperature, buoyancy pushes
-//      heavy/cold fluid down and light/hot fluid up
+//      heavy/cold fluid down and light/hot fluid up, fans push,
+//      vorticity confinement (optional) strengthens swirls
 //   3. advect velocity   - the flow carries itself along
 //   4. project           - make the flow incompressible (pressure)
 //   5. advect concentration and temperature - the flow carries them
@@ -56,9 +57,11 @@ void FluidSim::init(int w, int h) {
                        &concentrationField, &temperatureField, &scalarTemp,
                        &pressure, &pressureTemp, &divergence,
                        &buoyancy, &hydrostatic,
-                       &viscosityA, &diffuseOld, &diffuseNext}) {
+                       &viscosityA, &diffuseOld, &diffuseNext, &curl}) {
         f->resize(w, h);
     }
+    solid.assign(w * h, 0);
+    solidCells.clear();
     reset();
 }
 
@@ -67,6 +70,35 @@ void FluidSim::reset() {
         f->fill(0.0f);
     }
     temperatureField.fill(ambientTemperature);
+}
+
+// ---- Obstacles -------------------------------------------------
+
+void FluidSim::paintSolid(float cx, float cy, float radius, bool makeSolid) {
+    int xMin = std::max(1, (int)(cx - radius)), xMax = std::min(gridW - 2, (int)(cx + radius) + 1);
+    int yMin = std::max(1, (int)(cy - radius)), yMax = std::min(gridH - 2, (int)(cy + radius) + 1);
+    for (int y = yMin; y <= yMax; ++y) {
+        for (int x = xMin; x <= xMax; ++x) {
+            if (std::hypot(x - cx, y - cy) > radius) continue;
+            solid[y * gridW + x] = makeSolid ? 1 : 0;
+            // A cell that just changed starts with still fluid.
+            velX.at(x, y) = 0.0f;
+            velY.at(x, y) = 0.0f;
+        }
+    }
+    updateSolidList();
+}
+
+void FluidSim::clearObstacles() {
+    std::fill(solid.begin(), solid.end(), 0);
+    updateSolidList();
+}
+
+void FluidSim::updateSolidList() {
+    solidCells.clear();
+    for (int i = 0; i < (int)solid.size(); ++i) {
+        if (solid[i]) solidCells.push_back(i);
+    }
 }
 
 void FluidSim::fillBottom(float fraction) {
@@ -139,17 +171,19 @@ void FluidSim::step(float dt) {
         // Forces
         applyHeatSources(subDt);
         addBuoyancy(subDt);
+        applyFans(subDt);
+        addVorticityConfinement(subDt);
         // Move and correct the velocity
         advectVelocity(subDt);
         project();
         // The (incompressible) flow carries the fluid and its heat.
         advectScalar(concentrationField, scalarTemp, subDt);
         std::swap(concentrationField, scalarTemp);
-        setBoundary(concentrationField, BoundaryType::Scalar);
+        setBoundary(concentrationField, BoundaryType::Concentration);
 
         advectScalar(temperatureField, scalarTemp, subDt);
         std::swap(temperatureField, scalarTemp);
-        setBoundary(temperatureField, BoundaryType::Scalar);
+        setBoundary(temperatureField, BoundaryType::Temperature);
     }
 }
 
@@ -236,6 +270,27 @@ void FluidSim::addBuoyancy(float dt) {
         }
     }
 
+    // (1b) Obstacles. In a fluid at rest, pressure depends only on DEPTH:
+    //      the fluid flows around an obstacle and presses on it from all
+    //      sides. So for adding up weight, we treat a solid cell as if it
+    //      were filled with the fluid next to it at the same height
+    //      (the nearest fluid cells to its left and right).
+    for (int index : solidCells) {
+        int x = index % gridW;
+        int y = index / gridW;
+        float sum = 0.0f;
+        int count = 0;
+        for (int step : {-1, 1}) {
+            int nx = x + step;
+            while (nx >= 1 && nx <= gridW - 2 && isSolid(nx, y)) nx += step;
+            if (nx >= 1 && nx <= gridW - 2) {
+                sum += buoyancy.at(nx, y);
+                count++;
+            }
+        }
+        buoyancy.values[index] = (count > 0) ? sum / count : 0.0f;
+    }
+
     // (2) Hydrostatic pressure: start at 0 at the top and go down each
     //     column, adding the weight of each cell we pass (a downward push
     //     is weight, so it INCREASES the pressure below it). Using the
@@ -247,13 +302,83 @@ void FluidSim::addBuoyancy(float dt) {
             hydrostatic.at(x, y) = hydrostatic.at(x, y + 1) - pushBetween;
         }
     }
-    setBoundary(hydrostatic, BoundaryType::Scalar);
+    // Walls only: inside obstacles the values computed above are already
+    // right (equal pressure at equal depth), so they must not be replaced.
+    setBoundary(hydrostatic, BoundaryType::Scalar, false);
 
     // (3) Push sideways, from high hydrostatic pressure to low.
     for (int y = 1; y < gridH - 1; ++y) {
         for (int x = 1; x < gridW - 1; ++x) {
             float pressureDifference = 0.5f * (hydrostatic.at(x + 1, y) - hydrostatic.at(x - 1, y));
             velX.at(x, y) -= dt * pressureDifference;
+        }
+    }
+}
+
+// ---- Step 2c: fans --------------------------------------------
+//
+// Inside a fan's circle, the fluid's velocity is pulled toward the
+// fan's direction times fanSpeed (strongest in the middle). Like a real
+// fan: air passing through it is brought up to the fan's speed.
+
+void FluidSim::applyFans(float dt) {
+    float pull = std::min(1.0f, fanStrength * dt);
+    for (const Fan& fan : fans) {
+        float r = fan.radius;
+        int xMin = std::max(1, (int)(fan.x - r)), xMax = std::min(gridW - 2, (int)(fan.x + r));
+        int yMin = std::max(1, (int)(fan.y - r)), yMax = std::min(gridH - 2, (int)(fan.y + r));
+        float targetX = fan.dirX * fanSpeed;
+        float targetY = fan.dirY * fanSpeed;
+        for (int y = yMin; y <= yMax; ++y) {
+            for (int x = xMin; x <= xMax; ++x) {
+                float d = std::hypot(x - fan.x, y - fan.y);
+                if (d > r) continue;
+                float weight = 1.0f - d / r;
+                velX.at(x, y) += pull * weight * (targetX - velX.at(x, y));
+                velY.at(x, y) += pull * weight * (targetY - velY.at(x, y));
+            }
+        }
+    }
+}
+
+// ---- Step 2d: vorticity confinement (optional) ----------------
+//
+// "Vorticity" (curl) = how fast the fluid spins at each point:
+//     curl = d(velY)/dx - d(velX)/dy      (+ = counter-clockwise)
+// Our blending (bilinear advection) smooths away small swirls faster
+// than real air would. Vorticity confinement (Fedkiw, Stam & Jensen
+// 2001) finds the swirl centers and pushes AROUND them, in the
+// direction they already spin, giving back the lost detail:
+//   N = unit vector pointing toward stronger spin (toward the center)
+//   force = strength * (N x curl)  ->  in 2D: (N.y * curl, -N.x * curl)
+// It is a correction for numerical error, not new physics, so it is
+// switched on/off in the interface.
+
+void FluidSim::addVorticityConfinement(float dt) {
+    if (!vorticityConfinement || vorticityStrength <= 0.0f) return;
+
+    // (1) Curl of every cell.
+    for (int y = 1; y < gridH - 1; ++y) {
+        for (int x = 1; x < gridW - 1; ++x) {
+            curl.at(x, y) = 0.5f * ((velY.at(x + 1, y) - velY.at(x - 1, y))
+                                  - (velX.at(x, y + 1) - velX.at(x, y - 1)));
+        }
+    }
+
+    // (2) Push around the swirl centers. Skip cells touching a solid,
+    //     where the wall itself creates strong (real) spin.
+    for (int y = 2; y < gridH - 2; ++y) {
+        for (int x = 2; x < gridW - 2; ++x) {
+            if (!isFluid(x, y) || !isFluid(x - 1, y) || !isFluid(x + 1, y) ||
+                !isFluid(x, y - 1) || !isFluid(x, y + 1)) continue;
+            // Direction in which the spin gets stronger.
+            float gx = 0.5f * (std::fabs(curl.at(x + 1, y)) - std::fabs(curl.at(x - 1, y)));
+            float gy = 0.5f * (std::fabs(curl.at(x, y + 1)) - std::fabs(curl.at(x, y - 1)));
+            float length = std::sqrt(gx * gx + gy * gy) + 1e-6f;
+            float nx = gx / length, ny = gy / length;
+            float w = curl.at(x, y);
+            velX.at(x, y) += dt * vorticityStrength * ny * w;
+            velY.at(x, y) -= dt * vorticityStrength * nx * w;
         }
     }
 }
@@ -269,6 +394,7 @@ void FluidSim::addBuoyancy(float dt) {
 void FluidSim::advectScalar(const Field2D& source, Field2D& dest, float dt) {
     for (int y = 1; y < gridH - 1; ++y) {
         for (int x = 1; x < gridW - 1; ++x) {
+            if (isSolid(x, y)) continue;   // nothing moves inside an obstacle
             float fromX = x - dt * velX.at(x, y);
             float fromY = y - dt * velY.at(x, y);
             dest.at(x, y) = source.sample(fromX, fromY);
@@ -393,7 +519,7 @@ void FluidSim::project() {
             }
         }
         std::swap(pressure, pressureTemp);
-        setBoundary(pressure, BoundaryType::Scalar);
+        setBoundary(pressure, BoundaryType::Pressure);
     }
 
     // (c) Fluid is pushed from high pressure toward low pressure:
@@ -415,52 +541,131 @@ void FluidSim::project() {
 // and its inside neighbor) is what physics wants:
 //  - velocity going INTO the wall: wall cell = minus its neighbor,
 //    so the average at the wall is zero -> no flow through the wall.
-//  - everything else: wall cell = copy of its neighbor (no change
-//    across the wall). For velocity ALONG the wall this means fluid can
-//    slide along it ("free-slip"); for temperature it means no heat
-//    flows through the wall here (wall heat loss is handled separately).
+//  - velocity ALONG the wall:
+//      no-slip   (real walls): minus its neighbor -> fluid touching the
+//                wall stands still (it "sticks"). This creates a slow
+//                boundary layer that can peel off as swirls.
+//      free-slip (idealized):  copy of its neighbor -> fluid slides along.
+//  - everything else (temperature, concentration, pressure): copy of
+//    its neighbor, so nothing flows through the wall.
+//
+// Wind tunnel: the left wall becomes an INLET (air comes in at fanSpeed,
+// at room temperature, carrying thin smoke streaks so you can see the
+// flow) and the right wall an OUTLET (fluid leaves freely; the pressure
+// there is 0, like an opening to the outside).
 
-void FluidSim::setBoundary(Field2D& f, BoundaryType type) {
-    float signX = (type == BoundaryType::VelocityX) ? -1.0f : 1.0f;  // left/right walls
-    float signY = (type == BoundaryType::VelocityY) ? -1.0f : 1.0f;  // bottom/top walls
+void FluidSim::setBoundary(Field2D& f, BoundaryType type, bool includeObstacles) {
+    bool isVelX = (type == BoundaryType::VelocityX);
+    bool isVelY = (type == BoundaryType::VelocityY);
+    float along = noSlip ? -1.0f : 1.0f;   // rule for velocity along a wall
 
+    // Left and right walls.
     for (int y = 1; y < gridH - 1; ++y) {
-        f.at(0, y)         = signX * f.at(1, y);
-        f.at(gridW - 1, y) = signX * f.at(gridW - 2, y);
+        float& left  = f.at(0, y);
+        float& right = f.at(gridW - 1, y);
+        float leftIn  = f.at(1, y);
+        float rightIn = f.at(gridW - 2, y);
+
+        if (windTunnel) {
+            // Inlet
+            if (isVelX)                                   left = fanSpeed;
+            else if (isVelY)                              left = 0.0f;
+            else if (type == BoundaryType::Concentration) left = (streaksInWind && y % 16 < 2) ? 1.0f : 0.0f;
+            else if (type == BoundaryType::Temperature)   left = ambientTemperature;
+            else                                          left = leftIn;
+            // Outlet
+            if (type == BoundaryType::Pressure) right = -rightIn;   // pressure 0 at the opening
+            else                                right = rightIn;
+        } else {
+            float sign = isVelX ? -1.0f : (isVelY ? along : 1.0f);
+            left  = sign * leftIn;
+            right = sign * rightIn;
+        }
     }
+    // Bottom and top walls.
     for (int x = 1; x < gridW - 1; ++x) {
-        f.at(x, 0)         = signY * f.at(x, 1);
-        f.at(x, gridH - 1) = signY * f.at(x, gridH - 2);
+        float sign = isVelY ? -1.0f : (isVelX ? along : 1.0f);
+        f.at(x, 0)         = sign * f.at(x, 1);
+        f.at(x, gridH - 1) = sign * f.at(x, gridH - 2);
     }
     // Corners touch two walls: use the average of their two neighbors.
     f.at(0, 0)                 = 0.5f * (f.at(1, 0) + f.at(0, 1));
     f.at(gridW - 1, 0)         = 0.5f * (f.at(gridW - 2, 0) + f.at(gridW - 1, 1));
     f.at(0, gridH - 1)         = 0.5f * (f.at(1, gridH - 1) + f.at(0, gridH - 2));
     f.at(gridW - 1, gridH - 1) = 0.5f * (f.at(gridW - 2, gridH - 1) + f.at(gridW - 1, gridH - 2));
+
+    if (includeObstacles) setObstacleBoundary(f, type);
+}
+
+// ---- Obstacle surfaces ----------------------------------------
+//
+// The same rules as the walls, for solid cells next to fluid. Each
+// fluid neighbor contributes its value either MIRRORED (sign flipped)
+// or COPIED, and we take the average:
+//  - velocity pointing into the surface (the x-velocity of a neighbor
+//    to the left/right, the y-velocity of one below/above): mirrored,
+//    so nothing flows into the obstacle.
+//  - velocity along the surface: mirrored for no-slip (sticks),
+//    copied for free-slip (slides).
+//  - temperature, concentration, pressure: copied.
+// Solid cells deep inside an obstacle (no fluid neighbors) have
+// velocity 0.
+
+void FluidSim::setObstacleBoundary(Field2D& f, BoundaryType type) {
+    bool isVelX = (type == BoundaryType::VelocityX);
+    bool isVelY = (type == BoundaryType::VelocityY);
+    bool isVelocity = isVelX || isVelY;
+    float along = noSlip ? -1.0f : 1.0f;
+
+    for (int index : solidCells) {
+        int x = index % gridW;
+        int y = index / gridW;
+        float sum = 0.0f;
+        int count = 0;
+
+        // Neighbors to the left/right: x-velocity points into the surface.
+        for (int dx : {-1, 1}) {
+            if (!isFluid(x + dx, y)) continue;
+            float sign = isVelX ? -1.0f : (isVelY ? along : 1.0f);
+            sum += sign * f.at(x + dx, y);
+            count++;
+        }
+        // Neighbors below/above: y-velocity points into the surface.
+        for (int dy : {-1, 1}) {
+            if (!isFluid(x, y + dy)) continue;
+            float sign = isVelY ? -1.0f : (isVelX ? along : 1.0f);
+            sum += sign * f.at(x, y + dy);
+            count++;
+        }
+
+        if (count > 0)       f.values[index] = sum / count;
+        else if (isVelocity) f.values[index] = 0.0f;
+    }
 }
 
 // ---- Numbers for the stats panel ------------------------------
 
 float FluidSim::averageTemperature() const {
     double sum = 0.0;
+    int count = 0;
     for (int y = 1; y < gridH - 1; ++y)
         for (int x = 1; x < gridW - 1; ++x)
-            sum += temperatureField.at(x, y);
-    return (float)(sum / ((gridW - 2) * (gridH - 2)));
+            if (!isSolid(x, y)) { sum += temperatureField.at(x, y); count++; }
+    return count > 0 ? (float)(sum / count) : ambientTemperature;
 }
 
 float FluidSim::maxTemperature() const {
-    float m = temperatureField.at(1, 1);
+    float m = ambientTemperature;
     for (int y = 1; y < gridH - 1; ++y)
         for (int x = 1; x < gridW - 1; ++x)
-            m = std::max(m, temperatureField.at(x, y));
+            if (!isSolid(x, y)) m = std::max(m, temperatureField.at(x, y));
     return m;
 }
 
 float FluidSim::minTemperature() const {
-    float m = temperatureField.at(1, 1);
+    float m = ambientTemperature;
     for (int y = 1; y < gridH - 1; ++y)
         for (int x = 1; x < gridW - 1; ++x)
-            m = std::min(m, temperatureField.at(x, y));
+            if (!isSolid(x, y)) m = std::min(m, temperatureField.at(x, y));
     return m;
 }

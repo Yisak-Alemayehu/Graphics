@@ -38,9 +38,10 @@ public:
     void shutdown();
 
     // Start a new frame. Mouse position in pixels (top-left origin).
-    // mouseClicked = the left button went down THIS frame.
+    // mouseDown = the left button is held; mouseClicked = it went down
+    // THIS frame.
     void beginFrame(int screenWidth, int screenHeight,
-                    float mouseX, float mouseY, bool mouseClicked);
+                    float mouseX, float mouseY, bool mouseDown, bool mouseClicked);
 
     // ---- Drawing (added to this frame's list) ----
     void rect(float x, float y, float w, float h, Color color);
@@ -69,6 +70,18 @@ public:
                 const std::string& keyHint, bool selected, Color accent,
                 const Color* swatch = nullptr);
 
+    // A slider: label and valueText on one line, a bar below it.
+    // Drag the bar to change 'value' between minValue and maxValue.
+    // 'id' must be different for every slider. Returns true while it changes.
+    // Total height: SLIDER_H.
+    static constexpr float SLIDER_H = 44;
+    bool slider(int id, float x, float y, float w, const std::string& label,
+                const std::string& valueText, float& value,
+                float minValue, float maxValue, Color accent);
+
+    // True while a slider is being dragged (so the app ignores that mouse).
+    bool isDraggingSlider() const { return activeSlider >= 0; }
+
     // Draw everything collected this frame on top of the screen.
     void render();
 
@@ -91,6 +104,8 @@ private:
     int screenW = 1, screenH = 1;
     float mouseX = -1, mouseY = -1;
     bool mouseClicked = false;
+    bool mouseDown = false;
+    int activeSlider = -1;   // id of the slider being dragged, -1 = none
 
     std::vector<float> vertices;     // this frame's rectangles, 10 floats per corner
     unsigned int shaderProgram = 0;

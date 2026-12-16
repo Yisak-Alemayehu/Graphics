@@ -79,12 +79,14 @@ void UI::shutdown() {
 }
 
 void UI::beginFrame(int screenWidth, int screenHeight,
-                    float mx, float my, bool clicked) {
+                    float mx, float my, bool down, bool clicked) {
     screenW = screenWidth;
     screenH = screenHeight;
     mouseX = mx;
     mouseY = my;
+    mouseDown = down;
     mouseClicked = clicked;
+    if (!mouseDown) activeSlider = -1;   // releasing the button lets go of a slider
     vertices.clear();
 }
 
@@ -210,6 +212,40 @@ bool UI::button(float x, float y, float w, float h, const std::string& label,
     }
 
     return hovered && mouseClicked;
+}
+
+bool UI::slider(int id, float x, float y, float w, const std::string& label,
+                const std::string& valueText, float& value,
+                float minValue, float maxValue, Color accent) {
+    // Text line.
+    text(x, y, label, 2, Theme::textDim);
+    text(x + w - textWidth(valueText, 2), y, valueText, 2, Theme::text);
+
+    // The bar, and a knob at the current value.
+    float barY = y + 28;
+    float knobR = 8;
+    float barX = x + knobR, barW = w - 2 * knobR;   // room for the knob at both ends
+    float t = (value - minValue) / (maxValue - minValue);
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    rect(barX, barY - 3, barW, 6, Theme::button);
+    rect(barX, barY - 3, barW * t, 6, accent);
+
+    // Start dragging when clicked on the bar area; keep dragging while held.
+    if (mouseClicked && isHovered(x, barY - 12, w, 24)) activeSlider = id;
+    bool dragging = (activeSlider == id);
+    circle(barX + barW * t, barY, knobR, 0,
+           dragging || isHovered(x, barY - 12, w, 24) ? Theme::text : Color{0.8f, 0.82f, 0.86f, 1.0f});
+
+    if (dragging) {
+        float newT = (mouseX - barX) / barW;
+        newT = newT < 0 ? 0 : (newT > 1 ? 1 : newT);
+        float newValue = minValue + newT * (maxValue - minValue);
+        if (newValue != value) {
+            value = newValue;
+            return true;
+        }
+    }
+    return false;
 }
 
 void UI::render() {

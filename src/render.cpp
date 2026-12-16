@@ -30,13 +30,19 @@ std::string readTextFile(const std::string& path) {
 }
 
 void makeFluidColors(const Field2D& concentration, const Field2D& temperature,
+                     const std::vector<unsigned char>& solid,
                      const float fluidColor[3], float roomTemperature,
                      std::vector<float>& rgb) {
     const float air[3]  = {0.035f, 0.04f, 0.055f};   // background air: almost black
     const float hot[3]  = {1.00f, 0.30f, 0.05f};     // glow for hot
     const float cold[3] = {0.20f, 0.65f, 1.00f};     // glow for cold
+    const float rock[3] = {0.42f, 0.44f, 0.48f};     // obstacles
 
     for (int i = 0; i < concentration.width * concentration.height; ++i) {
+        if (solid[i]) {
+            for (int k = 0; k < 3; ++k) rgb[3 * i + k] = rock[k];
+            continue;
+        }
         // 1) Mix air color and fluid color by how much fluid is in the cell.
         float c = std::clamp(concentration.values[i], 0.0f, 1.0f);
         float color[3];

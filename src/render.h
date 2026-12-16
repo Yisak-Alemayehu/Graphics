@@ -55,7 +55,9 @@ private:
 // Turn the simulation into a color for every cell (3 floats per cell).
 //  - concentration 0 = background air (dark), 1 = the chosen fluid's color
 //  - temperature adds a glow: red where it is hot, blue where it is cold
+//  - solid (obstacle) cells are grey
 void makeFluidColors(const Field2D& concentration, const Field2D& temperature,
+                     const std::vector<unsigned char>& solid,
                      const float fluidColor[3], float roomTemperature,
                      std::vector<float>& rgb);
 

@@ -36,9 +36,12 @@ struct Field2D {
 // What kind of quantity a field holds. This decides how the walls
 // treat it (see setBoundary in fluid.cpp).
 enum class BoundaryType {
-    Scalar,      // concentration, temperature, pressure: wall copies its neighbor
-    VelocityX,   // horizontal velocity: must be zero through left/right walls
-    VelocityY,   // vertical velocity:   must be zero through bottom/top walls
+    Scalar,         // helper fields (divergence, ...): wall copies its neighbor
+    Pressure,       // like Scalar, but 0 at the wind tunnel's outlet
+    Concentration,  // like Scalar, but smoke streaks come in with the wind
+    Temperature,    // like Scalar, but room-temperature air comes in with the wind
+    VelocityX,      // horizontal velocity: must be zero through left/right walls
+    VelocityY,      // vertical velocity:   must be zero through bottom/top walls
 };
 
 // A heater or cooler: pulls the temperature around (x, y) toward
@@ -49,14 +52,29 @@ struct HeatSource {
     float temperature;   // degrees C it heats/cools toward
 };
 
+// A fan: inside its circle it pulls the fluid's velocity toward
+// (dirX, dirY) * fanSpeed. Placed with the mouse.
+struct Fan {
+    float x, y;          // position, in cells
+    float dirX, dirY;    // direction it blows (length 1)
+    float radius;        // size, in cells
+};
+
 class FluidSim {
 public:
     // Create a grid of w x h cells (including the wall ring).
     void init(int w, int h);
 
     // Still air at ambientTemperature, with none of the chosen fluid.
-    // (Heat sources are kept: they are tools, not part of the fluid.)
+    // (Heat sources, fans and obstacles are kept: they are tools, not
+    // part of the fluid.)
     void reset();
+
+    // ---- Obstacles (solid cells) ----
+    bool isSolid(int x, int y) const { return solid[y * gridW + x] != 0; }
+    // Make all cells within 'radius' of (x, y) solid (or fluid again).
+    void paintSolid(float x, float y, float radius, bool makeSolid);
+    void clearObstacles();
 
     // Fill the bottom 'fraction' of the box with the chosen fluid
     // (used to start liquids as a pool).
@@ -75,6 +93,7 @@ public:
     int height() const { return gridH; }
     const Field2D& concentration() const { return concentrationField; }
     const Field2D& temperature() const { return temperatureField; }
+    const std::vector<unsigned char>& solidMask() const { return solid; }
 
     // Numbers for the stats panel.
     float averageTemperature() const;
@@ -92,8 +111,21 @@ public:
     float ambientTemperature = 20.0f;   // degrees C
     float wallCoolingRate = 0.05f;   // per second: how fast heat leaks out of the box
     float heaterStrength = 8.0f;     // per second: how fast heaters reach their temperature
+    float fanSpeed = 0.0f;           // cells/s: speed of fans AND of the wind tunnel
+    float fanStrength = 10.0f;       // per second: how fast a fan brings fluid up to speed
+
+    // Walls and obstacles: true = fluid sticks to them ("no-slip", real),
+    // false = fluid slides along them ("free-slip", idealized).
+    bool noSlip = true;
+    // Wind tunnel: left wall blows air in at fanSpeed, right wall lets it out.
+    bool windTunnel = false;
+    bool streaksInWind = true;        // the wind carries thin streaks of the chosen fluid
+    // Vorticity confinement: give back small swirls lost to numerical smoothing.
+    bool vorticityConfinement = false;
+    float vorticityStrength = 0.0f;   // set by the app (see main.cpp)
 
     std::vector<HeatSource> heatSources;
+    std::vector<Fan> fans;
 
     // ---- Solver settings ----
     // Jacobi iterations for the pressure solve. More = more accurate
@@ -115,6 +147,8 @@ private:
     // The steps of one frame (called by step(), in this order).
     void applyHeatSources(float dt);
     void addBuoyancy(float dt);
+    void applyFans(float dt);
+    void addVorticityConfinement(float dt);
     void advectVelocity(float dt);
     void advectScalar(const Field2D& source, Field2D& dest, float dt);
     void diffuseVelocity(float dt);
@@ -122,7 +156,16 @@ private:
     void project();
 
     // Make the wall cells obey the wall rules for this kind of field.
-    void setBoundary(Field2D& field, BoundaryType type);
+    // includeObstacles = also apply the rules to obstacle surfaces.
+    void setBoundary(Field2D& field, BoundaryType type, bool includeObstacles = true);
+    // The same for the solid cells of obstacles.
+    void setObstacleBoundary(Field2D& field, BoundaryType type);
+    // Inside the box and not solid?
+    bool isFluid(int x, int y) const {
+        return x >= 1 && x <= gridW - 2 && y >= 1 && y <= gridH - 2 && !isSolid(x, y);
+    }
+    // Rebuild the list of solid cells after obstacles change.
+    void updateSolidList();
 
     int gridW = 0;
     int gridH = 0;
@@ -138,4 +181,8 @@ private:
     Field2D hydrostatic;               // weight of everything above each cell
     Field2D viscosityA;                // viscosity * dt for each cell (it depends on what's there)
     Field2D diffuseOld, diffuseNext;   // scratch space for viscosity
+    Field2D curl;                      // vorticity: how fast the fluid spins at each cell
+
+    std::vector<unsigned char> solid;  // 1 = obstacle cell, 0 = fluid (one per cell)
+    std::vector<int> solidCells;       // index (y * width + x) of every solid cell
 };
