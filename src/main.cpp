@@ -31,6 +31,7 @@
 
 #include "fluid.h"
 #include "fluids.h"
+#include "panel.h"
 #include "render.h"
 #include "ui.h"
 
@@ -230,94 +231,9 @@ static Color toolColor(Tool tool, Color fluidAccent) {
     }
 }
 
-// ---- Layout ---------------------------------------------------
-//
-// The fluid is a square in the middle (as big as fits), with a panel
-// on each side. Panels never get narrower than MIN_PANEL_W, so the
-// text always fits; on a small window the fluid shrinks instead.
-
-const int MARGIN = 16;
-const int MIN_PANEL_W = 360;
-const int MAX_PANEL_W = 440;
-
-// Sizes used inside the panels.
-const float PANEL_PAD = 16;   // space between a panel's edge and its contents
-const float CARD_PAD = 12;    // space between a card's edge and its text
-const float ROW_H = 24;       // one "label  value" row
-const float BUTTON_H = 34;
-const float BUTTON_GAP = 6;
-
-struct Layout {
-    ViewArea fluid;   // where the simulation is drawn
-    float panelW;     // width of each side panel
-    float leftX;      // left edge of the left panel
-    float rightX;     // left edge of the right panel
-    float panelY;     // top edge of both panels
-    float panelH;     // height of both panels
-};
-
-static Layout computeLayout(int screenW, int screenH) {
-    Layout L;
-    int fitHeight = screenH - 2 * MARGIN;
-    int fitWidth  = screenW - 2 * (MIN_PANEL_W + 2 * MARGIN);
-    L.fluid.size = std::max(64, std::min(fitHeight, fitWidth));
-    L.fluid.x = (screenW - L.fluid.size) / 2;
-    L.fluid.y = (screenH - L.fluid.size) / 2;
-
-    // Panels fill the space beside the fluid (up to a maximum width),
-    // and sit right next to it.
-    L.panelW = std::min((float)MAX_PANEL_W, (float)(L.fluid.x - 2 * MARGIN));
-    L.leftX  = L.fluid.x - MARGIN - L.panelW;
-    L.rightX = L.fluid.x + L.fluid.size + MARGIN;
-    L.panelY = MARGIN;
-    L.panelH = screenH - 2 * MARGIN;
-    return L;
-}
-
 // Grid cells <-> screen pixels inside the fluid square.
 static float gridToScreenX(const ViewArea& f, float gx) { return f.x + gx / GRID_W * f.size; }
 static float gridToScreenY(const ViewArea& f, float gy) { return f.y + (1.0f - gy / GRID_H) * f.size; }
-
-// ---- Small text helpers ---------------------------------------
-
-// "1.0e-06" is hard to read; print viscosity as "1.0e-6".
-static std::string formatScientific(float value) {
-    int exponent = (int)std::floor(std::log10(value));
-    float mantissa = value / std::pow(10.0f, (float)exponent);
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.1fe%d", mantissa, exponent);
-    return buf;
-}
-
-static std::string formatNumber(const char* format, float value) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), format, value);
-    return buf;
-}
-
-static Color fluidColor(int index, float alpha = 1.0f) {
-    const float* c = FLUID_TYPES[index].color;
-    return {c[0], c[1], c[2], alpha};
-}
-
-// A section title like "LIQUIDS". Returns the y below it.
-static float sectionHeading(UI& ui, float x, float y, const char* title) {
-    ui.text(x, y, title, 2, Theme::heading);
-    return y + 24;
-}
-
-// One "label ........ value" row inside a card. Returns the y below it.
-static float infoRow(UI& ui, float x, float y, float width,
-                     const std::string& label, const std::string& value) {
-    ui.text(x, y, label, 2, Theme::textDim);
-    ui.text(x + width - UI::textWidth(value, 2), y, value, 2, Theme::text);
-    return y + ROW_H;
-}
-
-// Height of a card holding 'rows' info rows (plus extra content height).
-static float cardHeight(int rows, float extra = 0) {
-    return 2 * CARD_PAD + rows * ROW_H - 8 + extra;
-}
 
 // ---- The panels -----------------------------------------------
 
@@ -337,48 +253,12 @@ static void buildLeftPanel(AppState& app, const Layout& L) {
     ui.text(x, y, "2D fluid simulator", 2, Theme::textDim);
     y += 34;
 
-    // Fluid buttons: liquids on the left, gases on the right.
-    ui.text(x, y, "LIQUIDS", 2, Theme::heading);
-    ui.text(x + halfW + BUTTON_GAP, y, "GASES", 2, Theme::heading);
-    y += 24;
-    int row[2] = {0, 0};
-    for (int i = 0; i < FLUID_TYPE_COUNT; ++i) {
-        int column = FLUID_TYPES[i].isGas ? 1 : 0;
-        float bx = x + column * (halfW + BUTTON_GAP);
-        float by = y + row[column] * (BUTTON_H + BUTTON_GAP);
-        row[column]++;
-        Color swatch = fluidColor(i);
-        if (ui.button(bx, by, halfW, BUTTON_H, FLUID_TYPES[i].name, "",
-                      i == app.fluidIndex, swatch, &swatch)) {
-            selectFluid(app, i);
-        }
-    }
-    y += 3 * (BUTTON_H + BUTTON_GAP) + 10;
-
-    // Properties card for the selected fluid (real-world values).
-    // The card is sized to fit: 6 rows plus the wrapped description.
-    const FluidType& fluid = FLUID_TYPES[app.fluidIndex];
-    float cx = x + CARD_PAD, cw = w - 2 * CARD_PAD;
-    float descriptionH = ui.wrappedHeight(cw, fluid.description, 2);
-    y = sectionHeading(ui, x, y, "PROPERTIES");
-    ui.rect(x, y, w, cardHeight(6, 10 + descriptionH), Theme::card);
-    y += CARD_PAD;
-    y = infoRow(ui, cx, y, cw, "Temp", formatNumber("%.0f C", fluid.temperature));
-    y = infoRow(ui, cx, y, cw, "Density",
-                formatNumber(fluid.density < 10 ? "%.1f kg/m3" : "%.0f kg/m3", fluid.density));
-    y = infoRow(ui, cx, y, cw, "Viscosity", formatScientific(fluid.viscosity) + " m2/s");
-    y = infoRow(ui, cx, y, cw, "vs water",
-                formatNumber("%.0fx", fluid.viscosity / FLUID_TYPES[0].viscosity));
-    y = infoRow(ui, cx, y, cw, "Expansion", formatScientific(fluid.expansion) + " /K");
-    // Atwood number: + sinks in air, - rises, ~0 neutral.
-    float A = atwoodNumber(fluid);
-    std::string behaviour = (A > 0.01f)  ? formatNumber("%+.2f sinks", A)
-                          : (A < -0.01f) ? formatNumber("%+.2f rises", A)
-                                         : "~0 neutral";
-    y = infoRow(ui, cx, y, cw, "Atwood A", behaviour);
-    y += 2;
-    y += ui.textWrapped(cx, y, cw, fluid.description, 2, Theme::textDim);
-    y += CARD_PAD + 10;
+    // Fluid buttons (liquids | gases) and the selected fluid's properties.
+    int clicked = -1;
+    y = fluidButtons(ui, x, y, w, app.fluidIndex, clicked);
+    if (clicked >= 0) selectFluid(app, clicked);
+    y = propertiesCard(ui, x, y, w, app.fluidIndex);
+    y += 10;
 
     // Environment: gravity, fan/wind speed, wall type.
     y = sectionHeading(ui, x, y, "ENVIRONMENT");

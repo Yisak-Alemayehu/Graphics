@@ -24,33 +24,39 @@ set(GLFW_BUILD_WAYLAND  ON  CACHE BOOL "" FORCE)
 set(GLFW_BUILD_X11      OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/glfw)
 
-# ---- Our program ----------------------------------------------
-add_executable(fluidlab
-    src/main.cpp
-    src/fluid.cpp
+# ---- Our programs ---------------------------------------------
+# fluidlab   = the 2D simulator
+# fluidlab3d = the 3D simulator (Milestone 9)
+# Both share the fluid table, the panels, the UI and the font.
+find_package(Threads REQUIRED)   # the 3D simulation uses all CPU threads
+
+set(SHARED_SOURCES
+    src/panel.cpp
     src/render.cpp
+    src/fluid.cpp
     src/ui.cpp
     src/font8x8.c
 )
+add_executable(fluidlab src/main.cpp ${SHARED_SOURCES})
+add_executable(fluidlab3d src/main3d.cpp src/fluid3d.cpp src/render3d.cpp ${SHARED_SOURCES})
 
-# GLFW ships a small header-only OpenGL loader ("glad") in deps/.
-# It finds the addresses of OpenGL 3.3 functions at runtime.
-# third_party is included so font8x8.c can find font8x8/font8x8_basic.h.
-# SYSTEM = don't show compiler warnings from code we didn't write.
-target_include_directories(fluidlab PRIVATE src)
-target_include_directories(fluidlab SYSTEM PRIVATE
-    third_party
-    third_party/glfw/deps
-)
+foreach(target fluidlab fluidlab3d)
+    # GLFW ships a small header-only OpenGL loader ("glad") in deps/.
+    # third_party is included so font8x8.c can find font8x8/font8x8_basic.h.
+    # SYSTEM = don't show compiler warnings from code we didn't write.
+    target_include_directories(${target} PRIVATE src)
+    target_include_directories(${target} SYSTEM PRIVATE
+        third_party
+        third_party/glfw/deps
+    )
+    target_link_libraries(${target} PRIVATE glfw Threads::Threads)
 
-target_link_libraries(fluidlab PRIVATE glfw)
-
-# Tell the program where the shader files live, so we can edit
-# them without rebuilding.
-target_compile_definitions(fluidlab PRIVATE
-    SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders/"
-)
-
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(fluidlab PRIVATE -Wall -Wextra)
-endif()
+    # Tell the program where the shader files live, so we can edit
+    # them without rebuilding.
+    target_compile_definitions(${target} PRIVATE
+        SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders/"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+    endif()
+endforeach()
