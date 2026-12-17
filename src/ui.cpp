@@ -7,6 +7,7 @@
 #include <glad/gl.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 // The font data lives in font8x8.c (compiled as C, see that file).
@@ -111,6 +112,23 @@ void UI::rect(float x, float y, float w, float h, Color color) {
 void UI::circle(float cx, float cy, float radius, float thickness, Color color) {
     float inner = (thickness > 0.0f) ? std::max(0.0f, 1.0f - thickness / radius) : 0.0f;
     addQuad(cx - radius, cy - radius, 2 * radius, 2 * radius, 0, 0, 1, 1, color, Circle, inner);
+}
+
+void UI::line(float x0, float y0, float x1, float y1, float thickness, Color c) {
+    // A line is a thin rectangle turned to point from start to end.
+    // (nx, ny) = direction across the line, half the thickness long.
+    float dx = x1 - x0, dy = y1 - y0;
+    float length = std::sqrt(dx * dx + dy * dy);
+    if (length < 1e-4f) return;
+    float nx = -dy / length * thickness * 0.5f;
+    float ny =  dx / length * thickness * 0.5f;
+    const float corners[6][2] = {
+        {x0 + nx, y0 + ny}, {x1 + nx, y1 + ny}, {x1 - nx, y1 - ny},
+        {x0 + nx, y0 + ny}, {x1 - nx, y1 - ny}, {x0 - nx, y0 - ny},
+    };
+    for (const auto& p : corners) {
+        vertices.insert(vertices.end(), {p[0], p[1], 0.0f, 0.0f, c.r, c.g, c.b, c.a, (float)Solid, 0.0f});
+    }
 }
 
 void UI::rectOutline(float x, float y, float w, float h, float t, Color color) {

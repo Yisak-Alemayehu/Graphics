@@ -37,7 +37,7 @@ set(SHARED_SOURCES
     src/ui.cpp
     src/font8x8.c
 )
-add_executable(fluidlab src/main.cpp ${SHARED_SOURCES})
+add_executable(fluidlab src/main.cpp src/views.cpp ${SHARED_SOURCES})
 add_executable(fluidlab3d src/main3d.cpp src/fluid3d.cpp src/render3d.cpp ${SHARED_SOURCES})
 
 foreach(target fluidlab fluidlab3d)

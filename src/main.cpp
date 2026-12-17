@@ -12,6 +12,8 @@
 //     Obstacle [O]: left drag = draw a solid, right drag = erase
 //     Fan [F]: drag to aim, release to place; right click = remove
 //   Sliders: gravity, fan/wind speed. Buttons: no-slip / free-slip walls.
+//   View modes: F1 normal, F2 speed, F3 temperature, F4 pressure,
+//   F5 vorticity (or M = next mode), A = arrows, D = tracers (dots).
 //   Space = pause, R = reset, G = grid lines, T = wind tunnel,
 //   V = vorticity confinement, N = switch wall type, C = clear all tools,
 //   P = screenshot, F11 = fullscreen, Esc = quit
@@ -19,6 +21,7 @@
 // Command line options:
 //   --windowed             start in a window instead of fullscreen
 //   --fluid N              start with fluid N (1-6)
+//   --view N               start in view mode N (1-5); --arrows, --tracers
 //   --screenshot FILE.png  save one frame to FILE.png and quit
 //                          (the mouse is ignored, so nothing can change the picture)
 // ---------------------------------------------------------------
@@ -34,6 +37,7 @@
 #include "panel.h"
 #include "render.h"
 #include "ui.h"
+#include "views.h"
 
 #include <algorithm>
 #include <cmath>
@@ -82,6 +86,9 @@ const float MAX_GRAVITY = 2.0f;
 // the extra detail into noise).
 const float VORTICITY_STRENGTH = 10.0f;
 
+// Number of tracer particles (the "dots" view).
+const int TRACER_COUNT = 3000;
+
 // Window size when not fullscreen.
 const int WINDOWED_W = 1500;
 const int WINDOWED_H = 860;
@@ -102,8 +109,12 @@ struct AppState {
     FluidSim sim;
     Renderer renderer;
     UI ui;
+    FieldView view;              // which quantity is shown, and its legend
+    Tracers tracers;
 
     bool paused = false;
+    bool showArrows = false;     // velocity arrows on top of the view
+    bool showTracers = false;    // particles carried by the flow
     int fluidIndex = 0;          // which entry of FLUID_TYPES is selected
     Tool tool = Tool::Stir;      // what the mouse does in the fluid
     bool showHint = true;        // "drag to stir" message, until the first stroke
@@ -210,9 +221,10 @@ static void addRoundObstacle(AppState& app) {
     app.sim.paintSolid(GRID_W * 0.25f, GRID_H * 0.5f, ROUND_OBSTACLE_RADIUS, true);
 }
 
-static const char* toolName(Tool tool) {
+// Short names for the 2-column tool buttons.
+static const char* toolButtonName(Tool tool) {
     switch (tool) {
-        case Tool::Stir:     return "Stir / Pour";
+        case Tool::Stir:     return "Pour";
         case Tool::Heater:   return "Heater";
         case Tool::Cooler:   return "Cooler";
         case Tool::Obstacle: return "Obstacle";
@@ -300,31 +312,57 @@ static void buildRightPanel(AppState& app, const Layout& L) {
     if (ui.button(x, y, halfW, BUTTON_H, "Pause", "", app.paused, accent)) app.paused = !app.paused;
     if (ui.button(right, y, halfW, BUTTON_H, "Reset", "", false, accent)) resetSimulation(app);
     y += BUTTON_H + BUTTON_GAP;
-    if (ui.button(x, y, halfW, BUTTON_H, "Grid", "", app.renderer.showGridLines, accent)) {
-        app.renderer.showGridLines = !app.renderer.showGridLines;
-    }
-    if (ui.button(right, y, halfW, BUTTON_H, "Tunnel", "", app.sim.windTunnel, FAN_COLOR)) {
+    if (ui.button(x, y, halfW, BUTTON_H, "Tunnel", "", app.sim.windTunnel, FAN_COLOR)) {
         app.sim.windTunnel = !app.sim.windTunnel;
     }
-    y += BUTTON_H + BUTTON_GAP;
-    if (ui.button(x, y, halfW, BUTTON_H, "Vorticity", "", app.sim.vorticityConfinement, accent)) {
+    if (ui.button(right, y, halfW, BUTTON_H, "Vorticity", "", app.sim.vorticityConfinement, accent)) {
         app.sim.vorticityConfinement = !app.sim.vorticityConfinement;
     }
-    if (ui.button(right, y, halfW, BUTTON_H, "Clear all", "", false, accent)) clearAllTools(app);
     y += BUTTON_H + BUTTON_GAP + 10;
 
-    // Tools: what the mouse does in the fluid.
+    // View: what the colors show (one of five), plus overlays that can
+    // be switched on in any mode.
+    y = sectionHeading(ui, x, y, "VIEW");
+    const char* viewLabels[VIEW_MODE_COUNT] = {"Normal", "Speed", "Temp", "Pressure", "Vorticity"};
+    for (int i = 0; i < VIEW_MODE_COUNT; ++i) {
+        float bx = (i % 2 == 0) ? x : right;
+        float by = y + (i / 2) * (BUTTON_H + BUTTON_GAP);
+        ViewMode mode = (ViewMode)i;
+        if (ui.button(bx, by, halfW, BUTTON_H, viewLabels[i], "", app.view.mode == mode, accent)) {
+            app.view.mode = mode;
+        }
+    }
+    // The 6th slot of the grid, then one more row.
+    float overlayY = y + 2 * (BUTTON_H + BUTTON_GAP);
+    if (ui.button(right, overlayY, halfW, BUTTON_H, "Arrows", "", app.showArrows, accent)) {
+        app.showArrows = !app.showArrows;
+    }
+    overlayY += BUTTON_H + BUTTON_GAP;
+    if (ui.button(x, overlayY, halfW, BUTTON_H, "Tracers", "", app.showTracers, accent)) {
+        app.showTracers = !app.showTracers;
+    }
+    if (ui.button(right, overlayY, halfW, BUTTON_H, "Grid", "", app.renderer.showGridLines, accent)) {
+        app.renderer.showGridLines = !app.renderer.showGridLines;
+    }
+    y = overlayY + BUTTON_H + BUTTON_GAP + 10;
+
+    // Tools: what the mouse does in the fluid (two per row, plus "Clear all").
     y = sectionHeading(ui, x, y, "TOOLS");
     const Tool tools[] = {Tool::Stir, Tool::Heater, Tool::Cooler, Tool::Obstacle, Tool::Fan};
-    const char* toolKeys[] = {"[Q]", "[W]", "[E]", "[O]", "[F]"};
+    const char* toolKeys[] = {"Q", "W", "E", "O", "F"};
+    const char* activeKey = "";
     for (int i = 0; i < 5; ++i) {
         Tool t = tools[i];
         Color swatch = toolColor(t, accent);
-        if (ui.button(x, y, w, BUTTON_H, toolName(t), toolKeys[i], app.tool == t, swatch, &swatch)) {
+        float bx = (i % 2 == 0) ? x : right;
+        if (ui.button(bx, y, halfW, BUTTON_H, toolButtonName(t), "", app.tool == t, swatch, &swatch)) {
             app.tool = t;
         }
-        y += BUTTON_H + BUTTON_GAP;
+        if (app.tool == t) activeKey = toolKeys[i];
+        if (i % 2 == 1) y += BUTTON_H + BUTTON_GAP;
     }
+    if (ui.button(right, y, halfW, BUTTON_H, "Clear all", "", false, accent)) clearAllTools(app);
+    y += BUTTON_H + BUTTON_GAP;
 
     // What the selected tool does (plus extra buttons for some tools).
     std::string help;
@@ -345,6 +383,7 @@ static void buildRightPanel(AppState& app, const Layout& L) {
             help = "Drag to aim, release to place. Right-click: remove.";
             break;
     }
+    help = std::string("[") + activeKey + "] " + help;
     y += 2;
     y += ui.textWrapped(x, y, w, help, 2, Theme::textDim);
     if (app.tool == Tool::Obstacle) {
@@ -356,18 +395,18 @@ static void buildRightPanel(AppState& app, const Layout& L) {
 
     // Live numbers.
     y = sectionHeading(ui, x, y, "STATS");
-    ui.rect(x, y, w, cardHeight(5), Theme::card);
-    float cardBottom = y + cardHeight(5);
+    ui.rect(x, y, w, cardHeight(4), Theme::card);
+    float cardBottom = y + cardHeight(4);
     y += CARD_PAD;
     y = infoRow(ui, cx, y, cw, "FPS", formatNumber("%.0f", app.shownFps));
-    y = infoRow(ui, cx, y, cw, "Step time", formatNumber("%.1f ms", app.shownSimMs));
-    y = infoRow(ui, cx, y, cw, "Sub-steps", std::to_string(app.sim.lastSubsteps));
+    y = infoRow(ui, cx, y, cw, "Step time", formatNumber("%.1f ms", app.shownSimMs)
+                                            + " x" + std::to_string(app.sim.lastSubsteps));
     y = infoRow(ui, cx, y, cw, "Avg temp", formatNumber("%.1f C", app.shownAvgTemp));
     infoRow(ui, cx, y, cw, "Min / max",
             formatNumber("%.0f", app.shownMinTemp) + formatNumber(" / %.0f C", app.shownMaxTemp));
 
     // Other keys, at the bottom - only if there is room (fullscreen).
-    const std::string footer = "F11 fullscreen, P screenshot, Esc quit";
+    const std::string footer = "F1-F5 or M view, A arrows, D tracers, F11 fullscreen, P screenshot, Esc quit";
     float footerH = ui.wrappedHeight(w, footer, 2);
     float footerY = L.panelY + L.panelH - PANEL_PAD - footerH;
     if (footerY > cardBottom + 10) ui.textWrapped(x, footerY, w, footer, 2, Theme::heading);
@@ -391,6 +430,10 @@ static void buildFluidOverlay(AppState& app, const Layout& L) {
     const ViewArea& f = L.fluid;
     ui.rectOutline(f.x - 2, f.y - 2, f.size + 4, f.size + 4, 2, fluidColor(app.fluidIndex, 0.5f));
     float cellPixels = (float)f.size / GRID_W;   // screen pixels per grid cell
+
+    // Flow overlays (under the tools, so the tools stay visible).
+    if (app.showTracers) app.tracers.draw(ui, f);
+    if (app.showArrows)  drawVelocityArrows(ui, f, app.sim, app.view.speedScale());
 
     // Wind tunnel: arrows along the inlet (left) side.
     if (app.sim.windTunnel) {
@@ -459,6 +502,17 @@ static void buildFluidOverlay(AppState& app, const Layout& L) {
         ui.text(f.x + (f.size - UI::textWidth(line2, 2)) / 2, cy + 26, line2, 2, Theme::textDim);
     }
 
+    // Color legend: below the view if there is room, else inside it at the bottom.
+    bool mouseInFluidCells = mouseInFluid && !app.ui.isDraggingSlider();
+    int cellX = mouseInFluidCells ? (int)app.mouseGridX : -1;
+    int cellY = mouseInFluidCells ? (int)app.mouseGridY : -1;
+    const FluidType& fluid = FLUID_TYPES[app.fluidIndex];
+    if (L.legendBelow) {
+        app.view.drawLegend(ui, f.x, f.y + f.size + LEGEND_GAP, f.size, fluid, cellX, cellY);
+    } else {
+        app.view.drawLegend(ui, f.x + 8, f.y + f.size - LEGEND_H - 8, f.size - 16, fluid, cellX, cellY);
+    }
+
     if (app.paused) {
         const std::string msg = "PAUSED - press Space";
         float w = UI::textWidth(msg, 2) + 32;
@@ -487,7 +541,7 @@ static void toggleFullscreen(GLFWwindow* window) {
 }
 
 // Called when a key is pressed or released.
-static void onKey(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mods*/) {
+static void onKey(GLFWwindow* window, int key, int /*scancode*/, int action, int mods) {
     if (action != GLFW_PRESS) return;
     AppState* app = (AppState*)glfwGetWindowUserPointer(window);
 
@@ -507,10 +561,19 @@ static void onKey(GLFWwindow* window, int key, int /*scancode*/, int action, int
         case GLFW_KEY_E:      app->tool = Tool::Cooler; break;
         case GLFW_KEY_O:      app->tool = Tool::Obstacle; break;
         case GLFW_KEY_F:      app->tool = Tool::Fan; break;
+        case GLFW_KEY_A:      app->showArrows = !app->showArrows; break;
+        case GLFW_KEY_D:      app->showTracers = !app->showTracers; break;
+        case GLFW_KEY_M:      // next view mode (Shift+M = previous)
+            app->view.mode = (ViewMode)(((int)app->view.mode + ((mods & GLFW_MOD_SHIFT) ? VIEW_MODE_COUNT - 1 : 1))
+                                        % VIEW_MODE_COUNT);
+            break;
         default:
-            // Keys 1..6 choose a fluid.
+            // Keys 1..6 choose a fluid, F1..F5 a view mode.
             if (key >= GLFW_KEY_1 && key < GLFW_KEY_1 + FLUID_TYPE_COUNT) {
                 selectFluid(*app, key - GLFW_KEY_1);
+            }
+            if (key >= GLFW_KEY_F1 && key < GLFW_KEY_F1 + VIEW_MODE_COUNT) {
+                app->view.mode = (ViewMode)(key - GLFW_KEY_F1);
             }
             break;
     }
@@ -635,15 +698,24 @@ int main(int argc, char** argv) {
     bool startWindowed = false;
     int startFluid = 0;
     const char* screenshotAndQuit = nullptr;
+    int startView = 0;
+    bool startArrows = false, startTracers = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--windowed") == 0) {
             startWindowed = true;
         } else if (std::strcmp(argv[i], "--fluid") == 0 && i + 1 < argc) {
             startFluid = std::clamp(std::atoi(argv[++i]) - 1, 0, FLUID_TYPE_COUNT - 1);
+        } else if (std::strcmp(argv[i], "--view") == 0 && i + 1 < argc) {
+            startView = std::clamp(std::atoi(argv[++i]) - 1, 0, VIEW_MODE_COUNT - 1);
+        } else if (std::strcmp(argv[i], "--arrows") == 0) {
+            startArrows = true;
+        } else if (std::strcmp(argv[i], "--tracers") == 0) {
+            startTracers = true;
         } else if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
             screenshotAndQuit = argv[++i];
         } else {
-            std::printf("Usage: fluidlab [--windowed] [--fluid 1-6] [--screenshot FILE.png]\n");
+            std::printf("Usage: fluidlab [--windowed] [--fluid 1-6] [--view 1-5] [--arrows] [--tracers]\n"
+                        "                [--screenshot FILE.png]\n");
             return 1;
         }
     }
@@ -689,6 +761,10 @@ int main(int argc, char** argv) {
     app.sim.init(GRID_W, GRID_H);
     app.sim.vorticityStrength = VORTICITY_STRENGTH;
     selectFluid(app, startFluid);   // water unless --fluid was given
+    app.view.mode = (ViewMode)startView;
+    app.showArrows = startArrows;
+    app.showTracers = startTracers;
+    app.tracers.init(TRACER_COUNT, GRID_W, GRID_H);
     if (!app.renderer.init(GRID_W, GRID_H) || !app.ui.init()) {
         std::fprintf(stderr, "Renderer setup failed\n");
         return 1;
@@ -738,7 +814,7 @@ int main(int argc, char** argv) {
             leftDown = leftClicked = false;
         }
 
-        Layout layout = computeLayout(fbW, fbH);
+        Layout layout = computeLayout(fbW, fbH, (int)(LEGEND_H + LEGEND_GAP));
         app.mouseScreenX = mouseX;
         app.mouseScreenY = mouseY;
 
@@ -755,11 +831,12 @@ int main(int argc, char** argv) {
             double t0 = glfwGetTime();
             app.sim.step(SIM_DT);
             simTimeTotal += glfwGetTime() - t0;
+            if (app.showTracers) app.tracers.update(app.sim, SIM_DT);
         }
 
         // 4) Draw: fluid first, then the interface on top.
-        makeFluidColors(app.sim.concentration(), app.sim.temperature(), app.sim.solidMask(),
-                        FLUID_TYPES[app.fluidIndex].color, ROOM_TEMPERATURE, gridColors);
+        // The colors depend on the view mode (fluid, speed, temperature, ...).
+        app.view.makeColors(app.sim, FLUID_TYPES[app.fluidIndex], SIM_DT / app.sim.lastSubsteps, gridColors);
         app.renderer.uploadGrid(gridColors);
         app.renderer.draw(fbW, fbH, layout.fluid);
         buildFluidOverlay(app, layout);

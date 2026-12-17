@@ -8,13 +8,20 @@
 #include <cmath>
 #include <cstdio>
 
-Layout computeLayout(int screenW, int screenH) {
+Layout computeLayout(int screenW, int screenH, int reserveBelow) {
     Layout L;
     int fitHeight = screenH - 2 * MARGIN;
     int fitWidth  = screenW - 2 * (MIN_PANEL_W + 2 * MARGIN);
     L.fluid.size = std::max(64, std::min(fitHeight, fitWidth));
     L.fluid.x = (screenW - L.fluid.size) / 2;
     L.fluid.y = (screenH - L.fluid.size) / 2;
+    // If there is enough spare height, move the view up so the space
+    // below it is free (the view + that space are centered together).
+    int spare = fitHeight - L.fluid.size;
+    L.legendBelow = reserveBelow > 0 && spare >= reserveBelow;
+    if (L.legendBelow) {
+        L.fluid.y = MARGIN + (spare - reserveBelow) / 2;
+    }
 
     // Panels fill the space beside the fluid (up to a maximum width),
     // and sit right next to it.

@@ -36,9 +36,13 @@ struct Layout {
     float rightX;     // left edge of the right panel
     float panelY;     // top edge of both panels
     float panelH;     // height of both panels
+    bool legendBelow; // true if the space asked for with reserveBelow is free
 };
 
-Layout computeLayout(int screenW, int screenH);
+// reserveBelow: pixels to keep free under the fluid view (for the 2D
+// color legend). Used only when the screen has spare height; check
+// fluid.y + fluid.size + reserveBelow <= screenH - MARGIN to know.
+Layout computeLayout(int screenW, int screenH, int reserveBelow = 0);
 
 // ---- Text helpers ---------------------------------------------
 

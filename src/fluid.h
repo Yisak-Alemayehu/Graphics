@@ -94,6 +94,14 @@ public:
     const Field2D& concentration() const { return concentrationField; }
     const Field2D& temperature() const { return temperatureField; }
     const std::vector<unsigned char>& solidMask() const { return solid; }
+    // Read-only access for the view modes (views.cpp).
+    const Field2D& velocityX() const { return velX; }       // cells/s
+    const Field2D& velocityY() const { return velY; }       // cells/s
+    // Pressure from the last projection, in cells^2/s. It is really
+    // pressure * dt / density, where dt is one SUB-step (see project()).
+    const Field2D& projectionPressure() const { return pressure; }
+    // Hydrostatic part (weight of what is above), pressure / density in cells^2/s^2.
+    const Field2D& hydrostaticPressure() const { return hydrostatic; }
 
     // Numbers for the stats panel.
     float averageTemperature() const;

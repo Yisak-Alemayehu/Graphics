@@ -48,6 +48,8 @@ public:
     void rectOutline(float x, float y, float w, float h, float thickness, Color color);
     // A filled circle (thickness = 0) or a ring of the given thickness.
     void circle(float centerX, float centerY, float radius, float thickness, Color color);
+    // A straight line from (x0, y0) to (x1, y1), 'thickness' pixels wide.
+    void line(float x0, float y0, float x1, float y1, float thickness, Color color);
     // Draw text with its top-left corner at (x, y). scale 2 = 16 px tall letters.
     void text(float x, float y, const std::string& str, int scale, Color color);
     // Like text(), but starts a new line before a word would pass maxWidth.
